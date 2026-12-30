@@ -221,6 +221,7 @@ impl Build {
                 if self.target.arch == "wasm64" {
                     args.push("-mwasm64".into());
                 }
+                args.extend(WASM_STACK.map(Into::into));
                 args.extend(self.exports.iter().map(|e| format!("--export={e}").into()));
                 args.extend(objects.chain(builtins));
             }
@@ -228,6 +229,7 @@ impl Build {
                 args.extend(
                     ["-flavor", "wasm", "--gc-sections", self.wasm_strip(), "--fatal-warnings"].map(Into::into),
                 );
+                args.extend(WASM_STACK.map(Into::into));
                 args.extend(self.exports.iter().map(|e| format!("--export={e}").into()));
                 args.push(libc("crt1-command.o")?);
                 args.extend(objects);
@@ -266,6 +268,10 @@ impl Build {
         Ok(args)
     }
 }
+
+/// As Rust has it. The linker gives 64 KB otherwise, and may put it behind the data, which a deep recursion then writes over;
+/// before the data it runs into the start of the memory, and stops.
+const WASM_STACK: [&str; 3] = ["--stack-first", "-z", "stack-size=1048576"];
 
 /// Rust's `compiler_builtins` names what handles a panic, which belongs to Rust's `std`, and never comes to it. As a script
 /// for the linker: if nothing else that is linked has it, it is nowhere.

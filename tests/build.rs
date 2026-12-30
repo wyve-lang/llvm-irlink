@@ -57,6 +57,37 @@ fn wasi_program_with_arguments() {
     assert_eq!(node(RUN_WASI, &[path.to_str().unwrap(), "a", "b", "c"]).1, Some(3));
 }
 
+/// 1,000 calls of 512 bytes each: more than the 64 KB that the linker gives by itself.
+#[test]
+fn a_deep_recursion_leaves_the_data_alone() {
+    let ir = "@data = global [4096 x i32] zeroinitializer
+define i32 @deep(i32 %n) noinline {
+  %room = alloca [128 x i32]
+  store volatile i32 -1, ptr %room
+  %end = icmp eq i32 %n, 0
+  br i1 %end, label %done, label %more
+more:
+  %m = sub i32 %n, 1
+  %r = call i32 @deep(i32 %m)
+  %v = load volatile i32, ptr %room
+  %s = add i32 %r, %v
+  ret i32 %s
+done:
+  ret i32 1000
+}
+define i32 @main() {
+  %r = call i32 @deep(i32 1000)
+  %p = getelementptr [4096 x i32], ptr @data, i32 0, i32 4000
+  %d = load volatile i32, ptr %p
+  %s = or i32 %r, %d
+  ret i32 %s
+}
+";
+    let path = out("deep.wasm");
+    Build::new(target("wasm32-wasip1")).ir(ir).link(&tools(), &path).unwrap();
+    assert_eq!(node(RUN_WASI, &[path.to_str().unwrap(), "deep"]).1, Some(0));
+}
+
 #[test]
 fn numbers_of_128_bits() {
     let ir = "define i32 @main(i32 %argc, ptr %argv) {
