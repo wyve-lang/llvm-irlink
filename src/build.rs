@@ -148,7 +148,9 @@ impl Build {
                 }
             });
         }
-        let args = self.linker_args(tools, &objects, out.as_ref())?;
+        let personality = dir.0.join("personality.ld");
+        std::fs::write(&personality, NO_PERSONALITY).map_err(|e| Error::io(personality.display().to_string(), e))?;
+        let args = self.linker_args(tools, &objects, personality, out.as_ref())?;
         let mut lld = Command::new(tools.lld());
         lld.args(args);
         run("rust-lld", lld, b"").map(drop)
@@ -198,10 +200,17 @@ impl Build {
         }
     }
 
-    fn linker_args(&self, tools: &Toolchain, objects: &[PathBuf], out: &Path) -> Result<Vec<OsString>, Error> {
+    fn linker_args(
+        &self,
+        tools: &Toolchain,
+        objects: &[PathBuf],
+        personality: PathBuf,
+        out: &Path,
+    ) -> Result<Vec<OsString>, Error> {
         let mut args: Vec<OsString> = Vec::new();
         let libc = |file: &str| tools.libc_file(&self.target, file).map(OsString::from);
         let objects = objects.iter().map(OsString::from);
+        let builtins = tools.builtins(&self.target).map(OsString::from);
         match self.target.platform() {
             // A call that does not fit the function is only a warning to the linker, and ends the program when it is made.
             Platform::Wasm => {
@@ -212,17 +221,20 @@ impl Build {
                 if self.target.arch == "wasm64" {
                     args.push("-mwasm64".into());
                 }
+                args.extend(WASM_STACK.map(Into::into));
                 args.extend(self.exports.iter().map(|e| format!("--export={e}").into()));
-                args.extend(objects);
+                args.extend(objects.chain(builtins));
             }
             Platform::Wasi => {
                 args.extend(
                     ["-flavor", "wasm", "--gc-sections", self.wasm_strip(), "--fatal-warnings"].map(Into::into),
                 );
+                args.extend(WASM_STACK.map(Into::into));
                 args.extend(self.exports.iter().map(|e| format!("--export={e}").into()));
                 args.push(libc("crt1-command.o")?);
                 args.extend(objects);
                 args.push(libc("libc.a")?);
+                args.extend(builtins);
             }
             Platform::MacOs => {
                 args.extend(["-flavor", "darwin", "-arch", self.target.apple_arch()].map(Into::into));
@@ -239,12 +251,16 @@ impl Build {
                 args.extend(self.exports.iter().map(|e| format!("--undefined={e}").into()));
                 args.extend([libc("crt1.o")?, libc("crti.o")?]);
                 args.extend(objects);
-                args.extend([libc("libc.a")?, libc("crtn.o")?]);
+                args.push(libc("libc.a")?);
+                args.extend(builtins);
+                args.push(personality.into());
+                args.push(libc("crtn.o")?);
             }
             Platform::Bare => {
                 args.extend(["-flavor", "gnu", "-static", "--gc-sections"].map(Into::into));
                 args.extend(self.exports.iter().map(|e| format!("--undefined={e}").into()));
-                args.extend(objects);
+                args.extend(objects.chain(builtins));
+                args.push(personality.into());
             }
         }
         args.extend(["-o".into(), out.into()]);
@@ -252,6 +268,14 @@ impl Build {
         Ok(args)
     }
 }
+
+/// As Rust has it. The linker gives 64 KB otherwise, and may put it behind the data, which a deep recursion then writes over;
+/// before the data it runs into the start of the memory, and stops.
+const WASM_STACK: [&str; 3] = ["--stack-first", "-z", "stack-size=1048576"];
+
+/// Rust's `compiler_builtins` names what handles a panic, which belongs to Rust's `std`, and never comes to it. As a script
+/// for the linker: if nothing else that is linked has it, it is nowhere.
+const NO_PERSONALITY: &str = "PROVIDE(rust_eh_personality = 0);\n";
 
 /// The entry that the libc of WASI looks for. WebAssembly has no calls with too many arguments, so clang gives `main` a name
 /// that says whether it takes any. Here a function with that name calls it. `module` is text as `opt` writes it, where the

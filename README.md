@@ -45,7 +45,10 @@ for its LLVM or an earlier one: `llvm-irlink --version` says which that is.
 | `*-apple-darwin` | `libSystem`, from Apple's SDK | macOS, or `SDKROOT` |
 | `*-none*` | nothing: give the linker script with `link_arg` | any machine |
 
-Not there: glibc, Windows, and the helper functions of compiler-rt (such as for the division of 128-bit integers).
+What LLVM calls where a CPU has no instruction for it, such as to multiply numbers of 128 bits, comes from Rust's
+`compiler_builtins`. For that the target has to be installed.
+
+Not there: glibc and Windows.
 
 On WebAssembly, a call that does not fit the function is an error at the link, not a trap when it is made. IR that declares
 `malloc(i64)` is thus refused for `wasm32`, where `size_t` has 32 bits.
