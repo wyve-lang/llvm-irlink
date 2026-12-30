@@ -1,0 +1,140 @@
+//! With the real tools. Needs `llvm-tools`, the targets named below, and `node` to run WebAssembly.
+
+use llvm_irlink::{Build, Error, Opt, Target, Toolchain};
+use std::{fs, path::PathBuf, process::Command};
+
+const ADD: &str = "define i32 @add(i32 %a, i32 %b) {\n  %c = add i32 %a, %b\n  ret i32 %c\n}\n";
+const HELLO: &str = include_str!("ir/hello.ll");
+
+fn tools() -> Toolchain {
+    Toolchain::find().unwrap()
+}
+
+fn target(name: &str) -> Target {
+    Target::parse(name).unwrap()
+}
+
+fn out(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+fn node(script: &str, args: &[&str]) -> (String, Option<i32>) {
+    let ran = Command::new("node").args(["--no-warnings", "-e", script]).args(args).output().expect("node");
+    assert!(ran.stderr.is_empty(), "{}", String::from_utf8_lossy(&ran.stderr));
+    (String::from_utf8(ran.stdout).unwrap(), ran.status.code())
+}
+
+const RUN_WASI: &str = r#"
+const { WASI } = require("wasi");
+const [file, ...args] = process.argv.slice(1);
+const wasi = new WASI({ version: "preview1", args });
+WebAssembly.instantiate(require("fs").readFileSync(file), wasi.getImportObject())
+  .then(m => process.exit(wasi.start(m.instance)));
+"#;
+
+#[test]
+fn wasm_with_an_export() {
+    let path = out("add.wasm");
+    Build::new(target("wasm32-unknown-unknown")).opt(Opt::Size).ir(ADD).export("add").link(&tools(), &path).unwrap();
+    let script = r#"WebAssembly.instantiate(require("fs").readFileSync(process.argv[1]))
+        .then(m => console.log(m.instance.exports.add(2, 40)))"#;
+    assert_eq!(node(script, &[path.to_str().unwrap()]).0, "42\n");
+    assert!(fs::metadata(&path).unwrap().len() < 100);
+}
+
+#[test]
+fn wasi_program_with_a_plain_main() {
+    let path = out("hello.wasm");
+    Build::new(target("wasm32-wasip1")).ir(HELLO).link(&tools(), &path).unwrap();
+    assert_eq!(node(RUN_WASI, &[path.to_str().unwrap(), "hello"]), ("hello from irlink\n".into(), Some(7)));
+}
+
+#[test]
+fn wasi_program_with_arguments() {
+    let path = out("args.wasm");
+    let ir = "define i32 @main(i32 %argc, ptr %argv) {\n  ret i32 %argc\n}\n";
+    Build::new(target("wasm32-wasip1")).ir(ir).link(&tools(), &path).unwrap();
+    assert_eq!(node(RUN_WASI, &[path.to_str().unwrap(), "a", "b", "c"]).1, Some(3));
+}
+
+#[test]
+fn a_call_that_does_not_fit_is_found_at_the_link() {
+    let main = "declare i32 @add(i32)\ndefine i32 @go() {\n  %r = call i32 @add(i32 1)\n  ret i32 %r\n}\n";
+    let r =
+        Build::new(target("wasm32-unknown-unknown")).ir(main).ir(ADD).export("go").link(&tools(), out("misfit.wasm"));
+    match r {
+        Err(Error::Tool { tool: "rust-lld", stderr }) => assert!(stderr.contains("signature mismatch"), "{stderr}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn linux_programs_from_any_machine() {
+    for (name, machine) in [("x86_64-unknown-linux-musl", 62), ("aarch64-unknown-linux-musl", 183)] {
+        let path = out(name);
+        Build::new(target(name)).ir(HELLO).link(&tools(), &path).unwrap();
+        let elf = fs::read(&path).unwrap();
+        assert_eq!(&elf[..4], b"\x7fELF");
+        assert_eq!(elf[18], machine);
+    }
+}
+
+#[test]
+fn a_program_for_this_machine_runs() {
+    for (k, opt) in [Opt::None, Opt::Speed, Opt::MoreSpeed, Opt::Size].into_iter().enumerate() {
+        let path = out(&format!("here{k}"));
+        Build::new(Target::host().unwrap()).opt(opt).ir(HELLO).link(&tools(), &path).unwrap();
+        let ran = Command::new(&path).output().unwrap();
+        assert_eq!(ran.stdout, b"hello from irlink\n", "{opt:?}");
+        assert_eq!(ran.status.code(), Some(7), "{opt:?}");
+    }
+}
+
+#[test]
+fn an_object_made_before_is_linked_in() {
+    let host = || Build::new(Target::host().unwrap());
+    let object = out("add.o");
+    host().ir(ADD).object(&tools(), &object).unwrap();
+    let main =
+        "declare i32 @add(i32, i32)\ndefine i32 @main() {\n  %r = call i32 @add(i32 20, i32 22)\n  ret i32 %r\n}\n";
+    let path = out("two");
+    host().ir(main).object_file(&object).link(&tools(), &path).unwrap();
+    assert_eq!(Command::new(&path).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn no_system_at_all() {
+    let path = out("bare.elf");
+    Build::new(target("aarch64-unknown-none"))
+        .ir(ADD)
+        .export("add")
+        .link_arg("--entry=add")
+        .link(&tools(), &path)
+        .unwrap();
+    assert_eq!(&fs::read(&path).unwrap()[..4], b"\x7fELF");
+}
+
+#[test]
+fn mistakes_name_the_tool_that_found_them() {
+    let build = |ir: &str| Build::new(Target::host().unwrap()).ir(ir).link(&tools(), out("wrong"));
+    match build("define i32 @main() {\n  ret i64 0\n}\n") {
+        Err(Error::Tool { tool: "opt", stderr }) => assert!(stderr.contains("2:"), "no line: {stderr}"),
+        other => panic!("{other:?}"),
+    }
+    match build("declare i32 @nowhere()\ndefine i32 @main() {\n  %r = call i32 @nowhere()\n  ret i32 %r\n}\n") {
+        Err(Error::Tool { tool: "rust-lld", stderr }) => assert!(stderr.contains("nowhere"), "{stderr}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_large_wrong_module_does_not_hang() {
+    let ir = format!("nonsense\n{}", "; a comment that fills the pipe\n".repeat(100_000));
+    let r = Build::new(Target::host().unwrap()).ir(ir).link(&tools(), out("large"));
+    assert!(matches!(r, Err(Error::Tool { tool: "opt", .. })), "{r:?}");
+}
+
+#[test]
+fn a_sysroot_without_the_tools_says_so() {
+    assert!(matches!(Toolchain::at(env!("CARGO_MANIFEST_DIR")), Err(Error::NoRust(_))));
+}

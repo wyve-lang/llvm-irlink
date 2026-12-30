@@ -1,0 +1,11 @@
+[package]
+name = "llvm-irlink"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "From LLVM IR to a linked program, with the opt, llc and rust-lld that Rust ships"
+license = "Apache-2.0 WITH LLVM-exception"
+repository = "https://github.com/wyve-lang/llvm-irlink"
+keywords = ["llvm", "linker", "wasm", "compiler", "lld"]
+categories = ["compilers", "development-tools::build-utils", "wasm"]
+publish = false
