@@ -94,4 +94,14 @@ impl Toolchain {
             Err(Error::Missing { path, install: format!("rustup target add {}", target.name()) })
         }
     }
+
+    /// What LLVM calls where a CPU has no instruction for it, such as to multiply numbers of 128 bits: Rust's
+    /// `compiler_builtins`. `None` if `target` is not installed, as programs that need none of it link without.
+    pub(crate) fn builtins(&self, target: &Target) -> Option<PathBuf> {
+        let lib = self.sysroot.join("lib/rustlib").join(target.name()).join("lib");
+        std::fs::read_dir(lib).ok()?.flatten().map(|f| f.path()).find(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            name.starts_with("libcompiler_builtins-") && name.ends_with(".rlib")
+        })
+    }
 }

@@ -58,6 +58,31 @@ fn wasi_program_with_arguments() {
 }
 
 #[test]
+fn numbers_of_128_bits() {
+    let ir = "define i32 @main(i32 %argc, ptr %argv) {
+  %a = sext i32 %argc to i128
+  %b = add i128 %a, 18446744073709551616
+  %c = mul i128 %b, %b
+  %d = udiv i128 %c, %b
+  %e = sub i128 %d, 18446744073709551616
+  %f = trunc i128 %e to i32
+  ret i32 %f
+}
+";
+    let path = out("wide.wasm");
+    Build::new(target("wasm32-wasip1")).ir(ir).link(&tools(), &path).unwrap();
+    // (2^64 + 3)^2 goes round at 2^128: 6 * 2^64 + 9, and less than 2^64 + 3 goes into that 6 times, less 0
+    assert_eq!(node(RUN_WASI, &[path.to_str().unwrap(), "a", "b", "c"]).1, Some(5));
+    for name in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+        Build::new(target(name)).ir(ir).link(&tools(), out(&format!("wide-{name}"))).unwrap();
+    }
+    // the one for this machine runs
+    let path = out("wide");
+    Build::new(Target::host().unwrap()).ir(ir).link(&tools(), &path).unwrap();
+    assert_eq!(Command::new(&path).args(["b", "c"]).status().unwrap().code(), Some(5));
+}
+
+#[test]
 fn a_call_that_does_not_fit_is_found_at_the_link() {
     let main = "declare i32 @add(i32)\ndefine i32 @go() {\n  %r = call i32 @add(i32 1)\n  ret i32 %r\n}\n";
     let r =
